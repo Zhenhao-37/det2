@@ -11,7 +11,9 @@ class HGDConvNeXtMultiInput(ConvNeXt_moe_MultiInput):
     def __init__(self, hgd_enabled=True, alpha_sar=0.02, alpha_rgb=0.02,
                  density_size=256, deform_output_size=512,
                  max_flow_px=2.0, target_sigmas=(20.0, 40.0, 60.0),
-                 target_thresholds=(32.0, 96.0), hgd_loss_weights=None,
+                 target_thresholds=(32.0, 96.0), adaptive_alpha=True,
+                 consistency_blur_kernel=3, fold_margin=0.0,
+                 hgd_loss_weights=None,
                  **kwargs):
         super().__init__(**kwargs)
         if self.MoE_Block_inds[0]:
@@ -22,6 +24,9 @@ class HGDConvNeXtMultiInput(ConvNeXt_moe_MultiInput):
             density_size=density_size, deform_output_size=deform_output_size,
             max_flow_px=max_flow_px, target_sigmas=target_sigmas,
             target_thresholds=target_thresholds,
+            adaptive_alpha=adaptive_alpha,
+            consistency_blur_kernel=consistency_blur_kernel,
+            fold_margin=fold_margin,
             loss_weights=hgd_loss_weights)
 
     @staticmethod

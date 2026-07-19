@@ -59,6 +59,23 @@ def grid_smoothness(grid):
     return _spatial_gradient_loss(grid.permute(0, 3, 1, 2))
 
 
+def grid_fold_loss(grid, margin=0.0):
+    dx = grid[:, :-1, 1:] - grid[:, :-1, :-1]
+    dy = grid[:, 1:, :-1] - grid[:, :-1, :-1]
+    determinant = dx[..., 0] * dy[..., 1] - dx[..., 1] * dy[..., 0]
+    return F.relu(float(margin) - determinant).mean()
+
+
+def density_confidence(density, perturbed_density, eps=1e-6):
+    dims = (1, 2, 3)
+    density = density / density.mean(dims, keepdim=True).clamp_min(eps)
+    perturbed_density = perturbed_density / perturbed_density.mean(
+        dims, keepdim=True).clamp_min(eps)
+    consistency = (density - perturbed_density).abs().mean(
+        dims, keepdim=True)
+    return torch.exp(-consistency), consistency
+
+
 def flow_regularization(flow_px):
     return flow_px.pow(2).mean() + _spatial_gradient_loss(flow_px)
 
@@ -129,8 +146,12 @@ class _CoordinateGridSampler(nn.Module):
 
         base_grid = identity_grid(n, output_size[0], output_size[1],
                                   density.device, density.dtype)
-        grid = ((1 - float(alpha)) * base_grid +
-                float(alpha) * density_grid).clamp(-1, 1)
+        alpha = torch.as_tensor(alpha, device=density.device,
+                                dtype=density.dtype)
+        if alpha.numel() not in (1, n):
+            raise ValueError('alpha must be scalar or have one value per image')
+        alpha = alpha.reshape(-1, 1, 1, 1)
+        grid = ((1 - alpha) * base_grid + alpha * density_grid).clamp(-1, 1)
         return grid, grid - base_grid
 
     def _sample(self, image, density, kernel, alpha):
@@ -379,13 +400,21 @@ class HGDStage0(nn.Module):
     def __init__(self, channels, alpha_sar=0.02, alpha_rgb=0.02,
                  density_size=256, deform_output_size=512,
                  max_flow_px=2.0, target_sigmas=(20.0, 40.0, 60.0),
-                 target_thresholds=(32.0, 96.0), loss_weights=None):
+                 target_thresholds=(32.0, 96.0), adaptive_alpha=True,
+                 consistency_blur_kernel=3, fold_margin=0.0,
+                 loss_weights=None):
         super().__init__()
         self.alpha = {'sar': alpha_sar, 'rgb': alpha_rgb}
         self.density_size = int(density_size)
         self.target_sigmas = tuple(target_sigmas)
         self.target_thresholds = tuple(target_thresholds)
-        self.loss_weights = dict(map=0.1, grid=0.5, flow=0.0)
+        self.adaptive_alpha = bool(adaptive_alpha)
+        self.consistency_blur_kernel = int(consistency_blur_kernel)
+        if self.consistency_blur_kernel < 1 or self.consistency_blur_kernel % 2 == 0:
+            raise ValueError('consistency_blur_kernel must be a positive odd number')
+        self.fold_margin = float(fold_margin)
+        self.loss_weights = dict(
+            map=0.1, grid=0.5, flow=0.0, consistency=0.05, fold=0.1)
         if loss_weights:
             self.loss_weights.update(loss_weights)
         self.density_stems = nn.ModuleDict({
@@ -418,13 +447,25 @@ class HGDStage0(nn.Module):
 
         density_size = (self.density_size, self.density_size)
         density = self.density_stems[modality](density_input, density_size)
+        consistency = density.new_zeros((density.shape[0], 1, 1, 1))
+        sample_alpha = alpha
+        if self.adaptive_alpha:
+            radius = self.consistency_blur_kernel // 2
+            blurred_input = F.avg_pool2d(
+                F.pad(density_input.float(), (radius,) * 4, mode='reflect'),
+                self.consistency_blur_kernel, stride=1)
+            perturbed_density = self.density_stems[modality](
+                blurred_input, density_size)
+            confidence, consistency = density_confidence(
+                density, perturbed_density)
+            sample_alpha = float(alpha) * confidence
         if modality == 'sar':
             deformed_image, grid, _, _ = self.samplers[modality](
-                image, density, alpha,
+                image, density, sample_alpha,
                 statistics_image=density_input[:, :1])
         else:
             deformed_image, grid, _ = self.samplers[modality](
-                image, density, alpha)
+                image, density, sample_alpha)
 
         deformed = shared_stage0(deformed_image)
         aligned, flow_px = self.registrations[modality](uniform, deformed)
@@ -437,6 +478,12 @@ class HGDStage0(nn.Module):
             grid_smoothness(grid),
             f'loss_hgd_flow_{modality}': self.loss_weights['flow'] *
             flow_loss,
+            f'loss_hgd_consistency_{modality}':
+            self.loss_weights['consistency'] * consistency.mean(),
+            f'loss_hgd_fold_{modality}': self.loss_weights['fold'] *
+            grid_fold_loss(grid, self.fold_margin),
+            f'hgd_alpha_{modality}': torch.as_tensor(
+                sample_alpha, device=density.device).detach().mean(),
         }
         if targets is not None:
             target_map = build_density_targets(

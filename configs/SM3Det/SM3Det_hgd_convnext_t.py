@@ -22,11 +22,26 @@ model = dict(
         max_flow_px=2.0,
         target_sigmas=(20.0, 40.0, 60.0),
         target_thresholds=(32.0, 96.0),
-        hgd_loss_weights=dict(map=0.1, grid=0.5, flow=0.0),
+        adaptive_alpha=True,
+        consistency_blur_kernel=3,
+        fold_margin=0.0,
+        hgd_loss_weights=dict(
+            map=0.1, grid=0.5, flow=0.0, consistency=0.05, fold=0.1),
         drop_path_rate=0.1,
         init_cfg=dict(
             type='Pretrained', prefix='backbone',
             checkpoint='../data/pretrained/convnext-tiny.pth')),
+    prototype_align=dict(
+        in_channels=256,
+        class_pairs=((0, 6), (4, 2), (5, 12)),
+        scale_thresholds=(32.0, 96.0),
+        temperature=0.1,
+        loss_weight=0.1,
+        ema_momentum=0.99,
+        min_anchor_count=1,
+        small_pool_grid=3,
+        medium_pool_edges=True,
+        class_margin=0.05),
     neck=dict(
         type='MultitaskFPN',
         in_channels=[96, 192, 384, 768],
@@ -167,7 +182,31 @@ iters_per_epoch = 35644
 runner = dict(
     _delete_=True, type='IterBasedRunner', max_iters=iters_per_epoch * 12)
 lr_config = dict(
-    policy='step', warmup='linear', warmup_iters=500,
+    policy='dynamic',
+    extra_args=dict(
+        T=3, b=0.4, ema=0.001,
+        backbone_policy='sigmoid_kl', head_policy='normal'),
+    reweight_losses=dict(
+        sar_loss_cls='sar_bbox_head',
+        sar_loss_bbox='sar_bbox_head',
+        sar_loss_dfl='sar_bbox_head',
+        rgb_loss_rpn_cls='rgb_rpn_head',
+        rgb_loss_rpn_bbox='rgb_rpn_head',
+        rgb_loss_cls='rgb_roi_head',
+        rgb_loss_bbox='rgb_roi_head',
+        loss_hgd_map_sar='backbone',
+        loss_hgd_grid_sar='backbone',
+        loss_hgd_flow_sar='backbone',
+        loss_hgd_consistency_sar='backbone',
+        loss_hgd_fold_sar='backbone',
+        loss_hgd_map_rgb='backbone',
+        loss_hgd_grid_rgb='backbone',
+        loss_hgd_flow_rgb='backbone',
+        loss_hgd_consistency_rgb='backbone',
+        loss_hgd_fold_rgb='backbone',
+        loss_gate='backbone',
+        loss_proto_align='backbone'),
+    warmup='linear', warmup_iters=500,
     warmup_ratio=1.0 / 3, step=[iters_per_epoch * 8,
                                iters_per_epoch * 11])
 checkpoint_config = dict(interval=iters_per_epoch)

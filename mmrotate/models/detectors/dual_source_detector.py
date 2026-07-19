@@ -1,8 +1,182 @@
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from mmdet.core import bbox2result
 
 from ..builder import ROTATED_DETECTORS
 from .trisource_H1stage_R2stage_detector import TriSourceDetector
+
+
+class ClassScalePrototypeAligner(nn.Module):
+
+    def __init__(self, in_channels=256,
+                 class_pairs=((0, 6), (4, 2), (5, 12)),
+                 scale_thresholds=(32.0, 96.0), temperature=0.1,
+                 loss_weight=0.1, ema_momentum=0.99,
+                 min_anchor_count=1, small_pool_grid=3,
+                 medium_pool_edges=True, class_margin=0.05):
+        super().__init__()
+        if not class_pairs:
+            raise ValueError('class_pairs must not be empty')
+        if temperature <= 0:
+            raise ValueError('temperature must be positive')
+        if not 0 <= ema_momentum < 1:
+            raise ValueError('ema_momentum must be in [0, 1)')
+        if min_anchor_count < 1:
+            raise ValueError('min_anchor_count must be positive')
+        if small_pool_grid != 3:
+            raise ValueError('small_pool_grid currently supports only 3')
+        self.register_buffer(
+            'class_pairs', torch.as_tensor(class_pairs, dtype=torch.long))
+        self.register_buffer(
+            'scale_thresholds',
+            torch.as_tensor(scale_thresholds, dtype=torch.float32))
+        self.temperature = float(temperature)
+        self.loss_weight = float(loss_weight)
+        self.ema_momentum = float(ema_momentum)
+        self.min_anchor_count = int(min_anchor_count)
+        self.small_pool_grid = int(small_pool_grid)
+        self.medium_pool_edges = bool(medium_pool_edges)
+        self.class_margin = float(class_margin)
+        prototype_count = len(class_pairs) * (len(scale_thresholds) + 1)
+        prototypes = torch.empty(prototype_count, in_channels)
+        nn.init.normal_(prototypes, std=0.02)
+        self.register_buffer('prototypes', prototypes)
+        self.register_buffer(
+            'prototype_counts', torch.zeros(prototype_count, dtype=torch.long))
+
+    def _common_labels(self, labels, domain):
+        column = 0 if domain == 'sar' else 1
+        common = labels.new_full(labels.shape, -1)
+        for index, label in enumerate(self.class_pairs[:, column]):
+            common[labels == label] = index
+        return common
+
+    @staticmethod
+    def _box_extent(boxes):
+        if boxes.shape[-1] == 4:
+            centers = torch.stack(
+                ((boxes[:, 0] + boxes[:, 2]) / 2,
+                 (boxes[:, 1] + boxes[:, 3]) / 2), dim=1)
+            width = (boxes[:, 2] - boxes[:, 0]).clamp_min(0)
+            height = (boxes[:, 3] - boxes[:, 1]).clamp_min(0)
+        elif boxes.shape[-1] >= 5:
+            centers = boxes[:, :2]
+            width = boxes[:, 2].clamp_min(0)
+            height = boxes[:, 3].clamp_min(0)
+        else:
+            raise ValueError('boxes must be HBB or OBB tensors')
+        return centers, width, height
+
+    @classmethod
+    def _box_geometry(cls, boxes):
+        centers, width, height = cls._box_extent(boxes)
+        return centers, torch.sqrt(width * height)
+
+    def _sampling_points(self, centers, widths, heights, scale,
+                         image_w, image_h):
+        """Return normalized pooling points for one object scale group."""
+        if scale == 0:
+            offsets = centers.new_tensor((
+                (-0.25, -0.25), (0.0, -0.25), (0.25, -0.25),
+                (-0.25, 0.0), (0.0, 0.0), (0.25, 0.0),
+                (-0.25, 0.25), (0.0, 0.25), (0.25, 0.25)))
+            offsets = offsets.unsqueeze(0)
+            points = centers[:, None, :] + offsets * torch.stack(
+                (widths, heights), dim=1)[:, None, :]
+        elif scale == 1 and self.medium_pool_edges:
+            offsets = centers.new_tensor((
+                (0.0, 0.0), (-0.35, 0.0), (0.35, 0.0),
+                (0.0, -0.35), (0.0, 0.35)))
+            points = centers[:, None, :] + offsets.unsqueeze(0) * torch.stack(
+                (widths, heights), dim=1)[:, None, :]
+        else:
+            points = centers[:, None, :]
+        points = torch.stack((
+            points[..., 0].clamp(0, max(image_w - 1, 0)),
+            points[..., 1].clamp(0, max(image_h - 1, 0))), dim=-1)
+        return torch.stack((
+            points[..., 0] * 2 / max(image_w - 1, 1) - 1,
+            points[..., 1] * 2 / max(image_h - 1, 1) - 1), dim=-1)
+
+    def _domain_samples(self, features, boxes, labels, metas, domain):
+        vectors = []
+        targets = []
+        thresholds = self.scale_thresholds.to(features[0].device)
+        scale_count = thresholds.numel() + 1
+        for batch_index, (image_boxes, image_labels, meta) in enumerate(
+                zip(boxes, labels, metas)):
+            common = self._common_labels(image_labels, domain)
+            valid = common >= 0
+            if not valid.any():
+                continue
+            centers, widths, heights = self._box_extent(image_boxes[valid])
+            sizes = torch.sqrt(widths * heights)
+            common = common[valid]
+            scales = torch.bucketize(sizes, thresholds)
+            image_shape = meta.get('img_shape', meta.get('pad_shape'))
+            if image_shape is None:
+                raise ValueError('img_shape or pad_shape is required')
+            image_h, image_w = image_shape[:2]
+            for scale in scales.unique():
+                selected = scales == scale
+                level = min(int(scale), len(features) - 1)
+                points = self._sampling_points(
+                    centers[selected], widths[selected], heights[selected],
+                    int(scale), image_w, image_h)
+                grid = points.reshape(1, 1, -1, 2).to(
+                    dtype=features[level].dtype)
+                sampled = F.grid_sample(
+                    features[level][batch_index:batch_index + 1], grid,
+                    mode='bilinear', padding_mode='border',
+                    align_corners=True)
+                sample_count = points.shape[1]
+                sampled = sampled[0, :, 0].reshape(
+                    features[level].shape[1], -1, sample_count).mean(dim=-1)
+                vectors.append(sampled.transpose(0, 1))
+                targets.append(common[selected] * scale_count + scale)
+        return vectors, targets
+
+    @torch.no_grad()
+    def _update_prototypes(self, vectors, targets):
+        for target in targets.unique().tolist():
+            target = int(target)
+            selected = targets == target
+            mean = F.normalize(vectors[selected].mean(dim=0, keepdim=True), dim=1)[0]
+            if self.prototype_counts[target] == 0:
+                self.prototypes[target].copy_(mean)
+            else:
+                updated = (self.ema_momentum * self.prototypes[target] +
+                           (1.0 - self.ema_momentum) * mean)
+                self.prototypes[target].copy_(F.normalize(updated, dim=0))
+            self.prototype_counts[target].add_(int(selected.sum()))
+
+    def forward(self, features, boxes, labels, metas):
+        vectors = []
+        targets = []
+        for domain in ('sar', 'rgb'):
+            if domain not in features:
+                continue
+            domain_vectors, domain_targets = self._domain_samples(
+                features[domain], boxes[domain], labels[domain],
+                metas[domain], domain)
+            vectors.extend(domain_vectors)
+            targets.extend(domain_targets)
+        if not vectors:
+            return self.prototypes.sum() * 0
+        vectors = F.normalize(torch.cat(vectors).float(), dim=1)
+        targets = torch.cat(targets).to(device=vectors.device, dtype=torch.long)
+        self._update_prototypes(vectors.detach(), targets)
+        prototypes = F.normalize(self.prototypes.float(), dim=1)
+        logits = vectors @ prototypes.transpose(0, 1) / self.temperature
+        active = self.prototype_counts >= self.min_anchor_count
+        logits = logits.masked_fill(~active[None, :], -1e4)
+        if self.class_margin > 0 and targets.unique().numel() > 1:
+            logits = logits.clone()
+            logits[torch.arange(logits.shape[0], device=logits.device), targets] -= \
+                self.class_margin
+        return self.loss_weight * F.cross_entropy(
+            logits, targets)
 
 
 @ROTATED_DETECTORS.register_module()
@@ -11,6 +185,7 @@ class DualSourceDetector(TriSourceDetector):
     def __init__(self, backbone, neck=None, rgb_rpn_head=None,
                  rgb_roi_head=None, rgb_train_cfg=None, rgb_test_cfg=None,
                  sar_bbox_head=None, sar_train_cfg=None, sar_test_cfg=None,
+                 prototype_align=None,
                  multi_tasks_reweight=None, reweight_losses=None,
                  train_cfg=None, test_cfg=None, pretrained=None,
                  init_cfg=None):
@@ -23,6 +198,8 @@ class DualSourceDetector(TriSourceDetector):
             reweight_losses=reweight_losses, train_cfg=train_cfg,
             test_cfg=test_cfg, pretrained=pretrained, init_cfg=init_cfg)
         self.train_datasets = ('sar', 'rgb')
+        self.prototype_aligner = (ClassScalePrototypeAligner(
+            **prototype_align) if prototype_align else None)
 
     def _model_device(self):
         try:
@@ -96,6 +273,10 @@ class DualSourceDetector(TriSourceDetector):
             hgd_targets=target_inputs, img_metas=meta_inputs)
         losses = {key: value for key, value in aux.items()
                   if key.startswith('loss_')}
+        if (self.prototype_aligner is not None and
+                all(domain in features for domain in ('sar', 'rgb'))):
+            losses['loss_proto_align'] = self.prototype_aligner(
+                features, boxes, labels, metas)
 
         if 'sar' in features:
             batch_shape = tuple(images['sar'].shape[-2:])

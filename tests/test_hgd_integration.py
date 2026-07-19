@@ -48,6 +48,49 @@ def test_optical_downsampler_uses_fixed_output_size_and_bounds_grid():
     assert density.grad is not None
 
 
+def test_sampler_supports_per_image_tensor_alpha():
+    hgd = load_hgd_modules()
+    sampler = hgd.OpticalGaussianDownsampler(
+        kernel_size=15, output_size=16)
+    image = torch.rand(2, 3, 32, 32)
+    density = torch.full((2, 1, 8, 8), 1e-3)
+    density[:, :, 1, 1] = 10
+    alpha = torch.tensor([0.0, 0.02], requires_grad=True)
+
+    sampled, _, displacement = sampler(image, density, alpha)
+
+    assert displacement[0].abs().max() < 1e-6
+    assert displacement[1].abs().max() > 0
+    sampled.mean().backward()
+    assert alpha.grad is not None
+
+
+def test_density_confidence_drops_when_spatial_predictions_disagree():
+    hgd = load_hgd_modules()
+    density = torch.ones(2, 1, 8, 8)
+    changed = density.clone()
+    changed[1, :, :4] = 4
+
+    confidence, consistency = hgd.density_confidence(density, changed)
+
+    assert confidence.shape == (2, 1, 1, 1)
+    assert consistency.shape == (2, 1, 1, 1)
+    assert confidence[0].item() == pytest.approx(1.0)
+    assert confidence[1] < confidence[0]
+    assert consistency[1] > consistency[0]
+
+
+def test_grid_fold_loss_detects_orientation_reversal():
+    hgd = load_hgd_modules()
+    identity = hgd.identity_grid(
+        1, 12, 16, torch.device('cpu'), torch.float32)
+    folded = identity.clone()
+    folded[..., 0] = -folded[..., 0]
+
+    assert hgd.grid_fold_loss(identity).item() == pytest.approx(0.0)
+    assert hgd.grid_fold_loss(folded).item() > 0
+
+
 def test_density_stem_outputs_positive_values():
     hgd = load_hgd_modules()
     stem = hgd.DensityStem(in_channels=3)
@@ -173,6 +216,12 @@ def test_hgd_backbone_returns_four_features_and_aux_dict():
     assert isinstance(aux, dict)
     assert 'loss_hgd_grid_sar' in aux
     assert 'loss_hgd_grid_rgb' in aux
+    assert 'loss_hgd_consistency_sar' in aux
+    assert 'loss_hgd_consistency_rgb' in aux
+    assert 'loss_hgd_fold_sar' in aux
+    assert 'loss_hgd_fold_rgb' in aux
+    assert 0 <= aux['hgd_alpha_sar'] <= 0.02
+    assert 0 <= aux['hgd_alpha_rgb'] <= 0.02
 
 
 def test_hgd_backbone_hard_bypass_keeps_uniform_contract():
@@ -245,6 +294,138 @@ def test_dual_source_gather_ignores_infrared_without_device_copy():
     assert infrared.grad is None
 
 
+def test_class_scale_prototype_alignment_is_shared_and_differentiable():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import \
+        ClassScalePrototypeAligner
+
+    sar_features = tuple(
+        torch.randn(1, 8, size, size, requires_grad=True)
+        for size in (16, 8, 4))
+    rgb_features = tuple(
+        torch.randn(1, 8, size, size, requires_grad=True)
+        for size in (16, 8, 4))
+    aligner = ClassScalePrototypeAligner(
+        in_channels=8,
+        class_pairs=((0, 6), (4, 2), (5, 12)),
+        scale_thresholds=(16.0, 32.0),
+        temperature=0.1,
+        loss_weight=0.1)
+    features = dict(sar=sar_features, rgb=rgb_features)
+    boxes = dict(
+        sar=[torch.tensor([[4., 4., 12., 12.],
+                           [8., 8., 56., 56.]])],
+        rgb=[torch.tensor([[8., 8., 8., 8., 0.],
+                           [32., 32., 40., 40., 0.]])])
+    labels = dict(
+        sar=[torch.tensor([0, 5])],
+        rgb=[torch.tensor([6, 12])])
+    metas = dict(
+        sar=[dict(img_shape=(64, 64, 3))],
+        rgb=[dict(img_shape=(64, 64, 3))])
+
+    loss = aligner(features, boxes, labels, metas)
+
+    assert torch.isfinite(loss)
+    assert loss.item() > 0
+    loss.backward()
+    assert aligner.prototypes.grad is None
+    assert sar_features[0].grad is not None
+    assert rgb_features[0].grad is not None
+
+
+def test_prototype_anchors_use_ema_buffers_not_trainable_parameters():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import \
+        ClassScalePrototypeAligner
+
+    aligner = ClassScalePrototypeAligner(
+        in_channels=4, class_pairs=((0, 6),), ema_momentum=0.5)
+    assert 'prototypes' not in dict(aligner.named_parameters())
+    assert 'prototypes' in dict(aligner.named_buffers())
+    sar_features = (torch.ones(1, 4, 8, 8, requires_grad=True),)
+    rgb_features = (torch.full((1, 4, 8, 8), 2., requires_grad=True),)
+    features = dict(sar=sar_features, rgb=rgb_features)
+    boxes = dict(
+        sar=[torch.tensor([[1., 1., 4., 4.]])],
+        rgb=[torch.tensor([[2., 2., 3., 3., 0.]])])
+    labels = dict(sar=[torch.tensor([0])], rgb=[torch.tensor([6])])
+    metas = dict(
+        sar=[dict(img_shape=(8, 8, 3))],
+        rgb=[dict(img_shape=(8, 8, 3))])
+    before = aligner.prototypes.clone()
+    loss = aligner(features, boxes, labels, metas)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert not torch.equal(before, aligner.prototypes)
+    assert aligner.prototypes.grad is None
+    assert sar_features[0].grad is not None
+    assert rgb_features[0].grad is not None
+
+
+def test_scale_aware_sampling_points_cover_small_and_medium_objects():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import \
+        ClassScalePrototypeAligner
+
+    aligner = ClassScalePrototypeAligner(in_channels=4, class_pairs=((0, 6),))
+    centers = torch.tensor([[16., 16.]])
+    widths = torch.tensor([8.])
+    heights = torch.tensor([4.])
+    small = aligner._sampling_points(
+        centers, widths, heights, scale=0, image_w=32, image_h=32)
+    medium = aligner._sampling_points(
+        centers, widths, heights, scale=1, image_w=32, image_h=32)
+    large = aligner._sampling_points(
+        centers, widths, heights, scale=2, image_w=32, image_h=32)
+    assert small.shape == (1, 9, 2)
+    assert medium.shape == (1, 5, 2)
+    assert large.shape == (1, 1, 2)
+    assert torch.all(small >= -1) and torch.all(small <= 1)
+
+
+def test_class_scale_prototype_alignment_ignores_unmatched_classes():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import \
+        ClassScalePrototypeAligner
+
+    aligner = ClassScalePrototypeAligner(
+        in_channels=4,
+        class_pairs=((0, 6), (4, 2), (5, 12)))
+    features = dict(
+        sar=(torch.randn(1, 4, 8, 8),),
+        rgb=(torch.randn(1, 4, 8, 8),))
+    boxes = dict(
+        sar=[torch.tensor([[1., 1., 4., 4.]])],
+        rgb=[torch.tensor([[2., 2., 3., 3., 0.]])])
+    labels = dict(sar=[torch.tensor([1])], rgb=[torch.tensor([0])])
+    metas = dict(
+        sar=[dict(img_shape=(8, 8, 3))],
+        rgb=[dict(img_shape=(8, 8, 3))])
+
+    loss = aligner(features, boxes, labels, metas)
+
+    assert loss.item() == pytest.approx(0.0)
+
+
+def test_class_scale_prototype_alignment_matches_feature_dtype():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import \
+        ClassScalePrototypeAligner
+
+    aligner = ClassScalePrototypeAligner(
+        in_channels=4, class_pairs=((0, 6),))
+    features = dict(
+        sar=(torch.randn(1, 4, 8, 8, dtype=torch.float64),))
+    boxes = dict(sar=[torch.tensor([[1., 1., 4., 4.]])])
+    labels = dict(sar=[torch.tensor([0])])
+    metas = dict(sar=[dict(img_shape=(8, 8, 3))])
+
+    loss = aligner(features, boxes, labels, metas)
+
+    assert torch.isfinite(loss)
+
+
 def test_single_gpu_moe_training_config():
     from mmcv import Config
 
@@ -259,8 +440,21 @@ def test_single_gpu_moe_training_config():
     assert cfg.model.backbone.deform_output_size == 512
     assert tuple(cfg.model.backbone.target_sigmas) == (20.0, 40.0, 60.0)
     assert tuple(cfg.model.backbone.target_thresholds) == (32.0, 96.0)
+    assert cfg.model.backbone.adaptive_alpha is True
+    assert cfg.model.backbone.consistency_blur_kernel == 3
+    assert cfg.model.backbone.fold_margin == 0.0
     assert cfg.model.backbone.hgd_loss_weights == dict(
-        map=0.1, grid=0.5, flow=0.0)
+        map=0.1, grid=0.5, flow=0.0, consistency=0.05, fold=0.1)
+    assert [tuple(pair) for pair in cfg.model.prototype_align.class_pairs] == [
+        (0, 6), (4, 2), (5, 12)]
+    assert tuple(cfg.model.prototype_align.scale_thresholds) == (32.0, 96.0)
+    assert cfg.model.prototype_align.temperature == 0.1
+    assert cfg.model.prototype_align.loss_weight == 0.1
+    assert cfg.model.prototype_align.ema_momentum == 0.99
+    assert cfg.model.prototype_align.min_anchor_count == 1
+    assert cfg.model.prototype_align.small_pool_grid == 3
+    assert cfg.model.prototype_align.medium_pool_edges is True
+    assert cfg.model.prototype_align.class_margin == 0.05
     assert cfg.optimizer_config.type == (
         'GradientCumulativeFp16OptimizerHook')
     assert cfg.optimizer_config.cumulative_iters == 8
@@ -269,3 +463,20 @@ def test_single_gpu_moe_training_config():
     assert cfg.iters_per_epoch == 35644
     assert cfg.runner.max_iters == 427728
     assert cfg.lr_config.step == [285152, 392084]
+
+
+def test_hgd_config_restores_dynamic_submodule_optimization():
+    from mmcv import Config
+
+    cfg = Config.fromfile(str(
+        PROJECT_ROOT / 'configs' / 'SM3Det' /
+        'SM3Det_hgd_convnext_t.py'))
+    assert cfg.lr_config.policy == 'dynamic'
+    assert cfg.lr_config.extra_args == dict(
+        T=3, b=0.4, ema=0.001,
+        backbone_policy='sigmoid_kl', head_policy='normal')
+    assert cfg.lr_config.reweight_losses['sar_loss_cls'] == 'sar_bbox_head'
+    assert cfg.lr_config.reweight_losses['rgb_loss_cls'] == 'rgb_roi_head'
+    assert cfg.lr_config.reweight_losses['loss_hgd_map_sar'] == 'backbone'
+    assert cfg.lr_config.reweight_losses['loss_hgd_map_rgb'] == 'backbone'
+    assert 'ifr_loss_cls' not in cfg.lr_config.reweight_losses
