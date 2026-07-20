@@ -117,7 +117,7 @@ class DynamicLrUpdaterHook(LrUpdaterHook):
                 loss = sum(loss)
             cur_losses['loss'].append(loss)
             cur_losses['name'].append(k)
-        cur_losses['loss'] = torch.tensor(cur_losses['loss']) 
+        cur_losses['loss'] = torch.tensor(cur_losses['loss']).clamp_min(1e-6)
         num_losses = len(cur_losses['loss']) 
         if self.history_ema_loss[0].steps < self.warmup_iters or self.extra_args['head_policy']=='None': # warmup ema
             batch_weight = torch.ones(num_losses)
@@ -172,6 +172,8 @@ class DynamicLrUpdaterHook(LrUpdaterHook):
                     break
             if is_shared:
                 new_lr[k] = new_lr[k] * shared_lr_reweight.item()
+            if self.min_lr is not None:
+                new_lr[k] = max(new_lr[k], self.min_lr)
         return new_lr
 
     def before_run(self, runner: 'runner.BaseRunner'):
@@ -212,7 +214,7 @@ class DynamicLrUpdaterHook(LrUpdaterHook):
                         elif isinstance(loss, list):
                             loss = sum(loss)
                         cur_losses['loss'].append(loss)
-                    cur_losses['loss'] = torch.tensor(cur_losses['loss']) 
+                    cur_losses['loss'] = torch.tensor(cur_losses['loss']).clamp_min(1e-6)
                     for i, loss in enumerate(cur_losses['loss']):
                         self.history_ema_loss[i].update(loss.item()) 
                 self._set_lr(runner, warmup_lr)

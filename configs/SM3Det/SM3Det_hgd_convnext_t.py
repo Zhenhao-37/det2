@@ -183,8 +183,9 @@ runner = dict(
     _delete_=True, type='IterBasedRunner', max_iters=iters_per_epoch * 12)
 lr_config = dict(
     policy='dynamic',
+    min_lr=1e-6,
     extra_args=dict(
-        T=3, b=0.4, ema=0.001,
+        T=5, b=0.4, ema=0.01,
         backbone_policy='sigmoid_kl', head_policy='normal'),
     reweight_losses=dict(
         sar_loss_cls='sar_bbox_head',
@@ -193,20 +194,8 @@ lr_config = dict(
         rgb_loss_rpn_cls='rgb_rpn_head',
         rgb_loss_rpn_bbox='rgb_rpn_head',
         rgb_loss_cls='rgb_roi_head',
-        rgb_loss_bbox='rgb_roi_head',
-        loss_hgd_map_sar='backbone',
-        loss_hgd_grid_sar='backbone',
-        loss_hgd_flow_sar='backbone',
-        loss_hgd_consistency_sar='backbone',
-        loss_hgd_fold_sar='backbone',
-        loss_hgd_map_rgb='backbone',
-        loss_hgd_grid_rgb='backbone',
-        loss_hgd_flow_rgb='backbone',
-        loss_hgd_consistency_rgb='backbone',
-        loss_hgd_fold_rgb='backbone',
-        loss_gate='backbone',
-        loss_proto_align='backbone'),
-    warmup='linear', warmup_iters=500,
+        rgb_loss_bbox='rgb_roi_head'),
+    warmup='linear', warmup_iters=2000,
     warmup_ratio=1.0 / 3, step=[iters_per_epoch * 8,
                                iters_per_epoch * 11])
 checkpoint_config = dict(interval=iters_per_epoch)
