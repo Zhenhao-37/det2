@@ -171,8 +171,10 @@ Keep the implementation in the fewest existing files:
   - expose shared and detection features;
   - update prototypes from detached RGB vectors;
   - compute SAR-only prototype loss through the detached adapter path.
-- `configs/SM3Det/SM3Det_hgd_convnext_t.py`
-  - set adapter width, prototype weight, and gradient-isolation flags.
+- `configs/SM3Det/SM3Det_hgd_convnext_t_asym_private.py`
+  - inherit the B4-v2 configuration;
+  - set adapter width, prototype weight, and gradient-isolation flags;
+  - leave the B4-v2 reference configuration unchanged.
 - `tests/test_hgd_integration.py`
   - add focused gradient, shape, prototype-update, and parameter checks.
 
@@ -201,9 +203,9 @@ Use the same data, seed, schedule, and evaluator for every comparison:
 | Experiment | Purpose |
 |---|---|
 | B4-v2, weight 0.05, no rotation | evidence-backed control |
-| control + asymmetric gradient only | isolate gradient protection |
-| control + private adapters only | isolate private capacity |
-| asymmetric gradient + private adapters | proposed complete method |
+| control + both adapters, prototype off | isolate private capacity |
+| control + SAR adapter and asymmetric prototype | isolate the gradient-protected alignment path |
+| asymmetric prototype + SAR/RGB adapters | proposed complete method |
 
 The complete method succeeds only if the full-data final checkpoint exceeds
 both B4 thresholds. Proxy results may select configurations but cannot satisfy
