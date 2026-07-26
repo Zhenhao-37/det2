@@ -271,7 +271,7 @@ class DualSourceDetector(TriSourceDetector):
             if not self.with_neck or not hasattr(self.neck, 'fpn_convs'):
                 raise ValueError('private adapters require an FPN neck')
             channels = int(self.neck.out_channels)
-            level_count = len(self.neck.fpn_convs)
+            level_count = int(self.neck.num_outs)
             for domain in private_adapter_domains:
                 if domain not in self.train_datasets:
                     raise ValueError(f'unsupported adapter domain: {domain}')
@@ -430,7 +430,7 @@ class DualSourceDetector(TriSourceDetector):
         features, _ = self.extract_feat(
             [img], [density_img], [domain], hgd_targets=[None],
             img_metas=[img_metas])
-        features = features[domain]
+        features = self._adapt_domain_features(features[domain], domain)
         if domain == 'sar':
             results = self.sar_bbox_head.simple_test(
                 features, img_metas, rescale=rescale)
@@ -447,7 +447,7 @@ class DualSourceDetector(TriSourceDetector):
         density = img.detach()
         features, _ = self.extract_feat(
             [img], [density], ['rgb'], hgd_targets=[None], img_metas=[[{}]])
-        features = features['rgb']
+        features = self._detection_features(features)['rgb']
         outputs = self.rgb_rpn_head(features)
         proposals = torch.randn(1000, 5, device=img.device)
         return outputs + self.rgb_roi_head.forward_dummy(features, proposals)

@@ -72,6 +72,53 @@ def test_detection_feature_path_updates_shared_and_private_features():
     assert detector.private_adapters['sar'][0].layers[-1].weight.grad is not None
 
 
+def test_simple_test_uses_private_adapter():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import DualSourceDetector
+
+    class AddOne(torch.nn.Module):
+
+        def forward(self, feature):
+            return feature + 1
+
+    detector = DualSourceDetector.__new__(DualSourceDetector)
+    torch.nn.Module.__init__(detector)
+    detector.train_datasets = ('sar', 'rgb')
+    detector.private_adapters = torch.nn.ModuleDict({
+        'sar': torch.nn.ModuleList([AddOne()]),
+    })
+    feature = torch.zeros(1, 4, 8, 8)
+    detector.extract_feat = lambda *args, **kwargs: ({'sar': (feature,)}, None)
+    received = {}
+
+    def simple_test(features, *args, **kwargs):
+        received['features'] = features
+        return [(torch.empty(0, 5), torch.empty(0, dtype=torch.long))]
+
+    detector.sar_bbox_head = SimpleNamespace(
+        num_classes=1, simple_test=simple_test)
+    detector.simple_test(
+        feature, [{}], feature, 'sar')
+
+    assert torch.equal(received['features'][0], feature + 1)
+
+
+def test_multitask_fpn_adapter_count_uses_output_levels():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.necks.Multitask_FPN import MultitaskFPN
+
+    neck = MultitaskFPN(
+        in_channels=[4, 4, 4, 4], out_channels=4, num_outs=5,
+        extra_level=1, add_extra_convs='on_output')
+    outputs = neck([
+        torch.randn(1, 4, 16, 16), torch.randn(1, 4, 8, 8),
+        torch.randn(1, 4, 4, 4), torch.randn(1, 4, 2, 2),
+    ])
+
+    assert len(neck.fpn_convs) == 6
+    assert len(outputs) == neck.num_outs == 5
+
+
 def load_hgd_modules():
     spec = importlib.util.spec_from_file_location('hgd_modules', MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
