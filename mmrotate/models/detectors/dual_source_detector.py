@@ -247,6 +247,8 @@ class DualSourceDetector(TriSourceDetector):
                  rgb_roi_head=None, rgb_train_cfg=None, rgb_test_cfg=None,
                  sar_bbox_head=None, sar_train_cfg=None, sar_test_cfg=None,
                  prototype_align=None,
+                 private_adapter_channels=0,
+                 private_adapter_domains=('sar', 'rgb'),
                  multi_tasks_reweight=None, reweight_losses=None,
                  train_cfg=None, test_cfg=None, pretrained=None,
                  init_cfg=None):
@@ -259,8 +261,27 @@ class DualSourceDetector(TriSourceDetector):
             reweight_losses=reweight_losses, train_cfg=train_cfg,
             test_cfg=test_cfg, pretrained=pretrained, init_cfg=init_cfg)
         self.train_datasets = ('sar', 'rgb')
+        align_cfg = dict(prototype_align or {})
+        self.prototype_detach_shared = bool(
+            align_cfg.pop('detach_shared', False))
         self.prototype_aligner = (ClassScalePrototypeAligner(
-            **prototype_align) if prototype_align else None)
+            **align_cfg) if prototype_align else None)
+        self.private_adapters = nn.ModuleDict()
+        if private_adapter_channels:
+            if not self.with_neck or not hasattr(self.neck, 'fpn_convs'):
+                raise ValueError('private adapters require an FPN neck')
+            channels = int(self.neck.out_channels)
+            level_count = len(self.neck.fpn_convs)
+            for domain in private_adapter_domains:
+                if domain not in self.train_datasets:
+                    raise ValueError(f'unsupported adapter domain: {domain}')
+                self.private_adapters[domain] = nn.ModuleList([
+                    ResidualFeatureAdapter(channels, private_adapter_channels)
+                    for _ in range(level_count)
+                ])
+        if self.prototype_detach_shared and 'sar' not in self.private_adapters:
+            raise ValueError(
+                'detach_shared requires a SAR private adapter')
 
     def _model_device(self):
         try:
@@ -310,6 +331,30 @@ class DualSourceDetector(TriSourceDetector):
                     by_domain[domain] = self.neck(by_domain[domain])
         return by_domain, aux
 
+    def _adapt_domain_features(self, features, domain, detach=False):
+        inputs = tuple(feature.detach() if detach else feature
+                       for feature in features)
+        if domain not in self.private_adapters:
+            return inputs
+        adapters = self.private_adapters[domain]
+        if len(inputs) != len(adapters):
+            raise ValueError('feature and adapter level counts must match')
+        return tuple(adapter(feature)
+                     for adapter, feature in zip(adapters, inputs))
+
+    def _prototype_features(self, shared_features):
+        return dict(
+            sar=self._adapt_domain_features(
+                shared_features['sar'], 'sar', self.prototype_detach_shared),
+            rgb=tuple(feature.detach() for feature in shared_features['rgb'])
+            if self.prototype_detach_shared else shared_features['rgb'])
+
+    def _detection_features(self, shared_features):
+        return {
+            domain: self._adapt_domain_features(features, domain)
+            for domain, features in shared_features.items()
+        }
+
     def forward_train(self, img, img_metas, density_img, gt_bboxes,
                       gt_labels, gt_bboxes_ignore=None, gt_masks=None,
                       proposals=None, **kwargs):
@@ -329,15 +374,16 @@ class DualSourceDetector(TriSourceDetector):
         meta_inputs = [metas[name] for name in domains]
         self.source_ratio = [batch.shape[0] for batch in batch_inputs]
 
-        features, aux = self.extract_feat(
+        shared_features, aux = self.extract_feat(
             batch_inputs, density_inputs, domains,
             hgd_targets=target_inputs, img_metas=meta_inputs)
         losses = {key: value for key, value in aux.items()
                   if key.startswith('loss_')}
         if (self.prototype_aligner is not None and
-                all(domain in features for domain in ('sar', 'rgb'))):
+                all(domain in shared_features for domain in ('sar', 'rgb'))):
             losses['loss_proto_align'] = self.prototype_aligner(
-                features, boxes, labels, metas)
+                self._prototype_features(shared_features), boxes, labels, metas)
+        features = self._detection_features(shared_features)
 
         if 'sar' in features:
             batch_shape = tuple(images['sar'].shape[-2:])

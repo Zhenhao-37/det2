@@ -27,6 +27,51 @@ def test_private_feature_adapter_starts_as_identity():
     assert adapter.layers[-1].weight.grad is not None
 
 
+def test_prototype_feature_path_detaches_shared_features():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import (
+        DualSourceDetector, ResidualFeatureAdapter)
+
+    detector = DualSourceDetector.__new__(DualSourceDetector)
+    torch.nn.Module.__init__(detector)
+    detector.prototype_detach_shared = True
+    detector.private_adapters = torch.nn.ModuleDict({
+        'sar': torch.nn.ModuleList([ResidualFeatureAdapter(4, 2)]),
+        'rgb': torch.nn.ModuleList([ResidualFeatureAdapter(4, 2)]),
+    })
+    sar = torch.randn(1, 4, 8, 8, requires_grad=True)
+    rgb = torch.randn(1, 4, 8, 8, requires_grad=True)
+
+    prototype_features = detector._prototype_features(
+        dict(sar=(sar,), rgb=(rgb,)))
+    prototype_features['sar'][0].sum().backward()
+
+    assert sar.grad is None
+    assert rgb.grad is None
+    assert detector.private_adapters['sar'][0].layers[-1].weight.grad is not None
+    assert detector.private_adapters['rgb'][0].layers[-1].weight.grad is None
+
+
+def test_detection_feature_path_updates_shared_and_private_features():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import (
+        DualSourceDetector, ResidualFeatureAdapter)
+
+    detector = DualSourceDetector.__new__(DualSourceDetector)
+    torch.nn.Module.__init__(detector)
+    detector.private_adapters = torch.nn.ModuleDict({
+        'sar': torch.nn.ModuleList([ResidualFeatureAdapter(4, 2)]),
+    })
+    shared = torch.randn(1, 4, 8, 8, requires_grad=True)
+
+    output = detector._detection_features(dict(sar=(shared,)))['sar'][0]
+    output.sum().backward()
+
+    assert shared.grad is not None
+    assert shared.grad.abs().sum() > 0
+    assert detector.private_adapters['sar'][0].layers[-1].weight.grad is not None
+
+
 def load_hgd_modules():
     spec = importlib.util.spec_from_file_location('hgd_modules', MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
