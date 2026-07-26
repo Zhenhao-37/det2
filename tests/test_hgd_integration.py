@@ -441,6 +441,73 @@ def test_class_scale_prototype_alignment_matches_feature_dtype():
     assert torch.isfinite(loss)
 
 
+def test_rgb_teacher_updates_prototype_without_rgb_gradient():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import \
+        ClassScalePrototypeAligner
+
+    aligner = ClassScalePrototypeAligner(
+        in_channels=4,
+        class_pairs=((0, 6), (4, 2)),
+        scale_thresholds=(4.0, 8.0),
+        loss_weight=0.05,
+        ema_momentum=0.5,
+        rgb_teacher=True)
+    sar = torch.zeros(1, 4, 8, 8, requires_grad=True)
+    rgb = torch.zeros(2, 4, 8, 8, requires_grad=True)
+    with torch.no_grad():
+        sar[:, 0] = 1
+        rgb[0, 1] = 1
+        rgb[1, 2] = 1
+    features = dict(sar=(sar,), rgb=(rgb,))
+    boxes = dict(
+        sar=[torch.tensor([[2., 2., 3., 3.]])],
+        rgb=[torch.tensor([[3., 3., 3., 3., 0.]]),
+             torch.tensor([[3., 3., 3., 3., 0.]])])
+    labels = dict(
+        sar=[torch.tensor([0])],
+        rgb=[torch.tensor([6]), torch.tensor([2])])
+    metas = dict(
+        sar=[dict(img_shape=(8, 8, 3))],
+        rgb=[dict(img_shape=(8, 8, 3)), dict(img_shape=(8, 8, 3))])
+
+    loss = aligner(features, boxes, labels, metas)
+    loss.backward()
+
+    assert torch.allclose(
+        aligner.prototypes[0], torch.tensor([0., 1., 0., 0.]))
+    assert sar.grad is not None
+    assert sar.grad.abs().sum() > 0
+    assert rgb.grad is None
+
+
+def test_rgb_teacher_ignores_sar_bucket_without_rgb_anchor():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import \
+        ClassScalePrototypeAligner
+
+    aligner = ClassScalePrototypeAligner(
+        in_channels=4,
+        class_pairs=((0, 6), (4, 2)),
+        scale_thresholds=(4.0, 8.0),
+        rgb_teacher=True)
+    features = dict(
+        sar=(torch.randn(1, 4, 8, 8, requires_grad=True),),
+        rgb=(torch.randn(1, 4, 8, 8, requires_grad=True),))
+    boxes = dict(
+        sar=[torch.tensor([[2., 2., 3., 3.]])],
+        rgb=[torch.tensor([[3., 3., 3., 3., 0.]])])
+    labels = dict(sar=[torch.tensor([4])], rgb=[torch.tensor([6])])
+    metas = dict(
+        sar=[dict(img_shape=(8, 8, 3))],
+        rgb=[dict(img_shape=(8, 8, 3))])
+
+    loss = aligner(features, boxes, labels, metas)
+
+    assert torch.isfinite(loss)
+    assert loss.item() == pytest.approx(0.0)
+
+
 def test_single_gpu_moe_training_config():
     from mmcv import Config
 

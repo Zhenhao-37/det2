@@ -32,7 +32,7 @@ class ClassScalePrototypeAligner(nn.Module):
                  loss_weight=0.1, ema_momentum=0.99,
                  min_anchor_count=1, small_pool_grid=3,
                  medium_pool_edges=True, class_margin=0.05,
-                 rotate_sampling=False):
+                 rotate_sampling=False, rgb_teacher=False):
         super().__init__()
         if not class_pairs:
             raise ValueError('class_pairs must not be empty')
@@ -57,6 +57,7 @@ class ClassScalePrototypeAligner(nn.Module):
         self.medium_pool_edges = bool(medium_pool_edges)
         self.class_margin = float(class_margin)
         self.rotate_sampling = bool(rotate_sampling)
+        self.rgb_teacher = bool(rgb_teacher)
         prototype_count = len(class_pairs) * (len(scale_thresholds) + 1)
         prototypes = torch.empty(prototype_count, in_channels)
         nn.init.normal_(prototypes, std=0.02)
@@ -182,7 +183,44 @@ class ClassScalePrototypeAligner(nn.Module):
                 self.prototypes[target].copy_(F.normalize(updated, dim=0))
             self.prototype_counts[target].add_(int(selected.sum()))
 
+    def _prototype_loss(self, vectors, targets):
+        vectors = F.normalize(vectors.float(), dim=1)
+        targets = targets.to(device=vectors.device, dtype=torch.long)
+        active = self.prototype_counts >= self.min_anchor_count
+        valid = active[targets]
+        if not valid.any():
+            return vectors.sum() * 0
+        vectors = vectors[valid]
+        targets = targets[valid]
+        prototypes = F.normalize(self.prototypes.float(), dim=1)
+        logits = vectors @ prototypes.transpose(0, 1) / self.temperature
+        logits = logits.masked_fill(~active[None, :], -1e4)
+        if self.class_margin > 0 and targets.unique().numel() > 1:
+            logits = logits.clone()
+            rows = torch.arange(logits.shape[0], device=logits.device)
+            logits[rows, targets] -= self.class_margin
+        return self.loss_weight * F.cross_entropy(logits, targets)
+
     def forward(self, features, boxes, labels, metas):
+        if self.rgb_teacher:
+            rgb_vectors, rgb_targets = self._domain_samples(
+                features['rgb'], boxes['rgb'], labels['rgb'], metas['rgb'],
+                'rgb')
+            if rgb_vectors:
+                teacher_vectors = F.normalize(
+                    torch.cat(rgb_vectors).detach().float(), dim=1)
+                teacher_targets = torch.cat(rgb_targets).to(
+                    device=teacher_vectors.device, dtype=torch.long)
+                self._update_prototypes(teacher_vectors, teacher_targets)
+
+            sar_vectors, sar_targets = self._domain_samples(
+                features['sar'], boxes['sar'], labels['sar'], metas['sar'],
+                'sar')
+            if not sar_vectors:
+                return self.prototypes.sum() * 0
+            return self._prototype_loss(
+                torch.cat(sar_vectors), torch.cat(sar_targets))
+
         vectors = []
         targets = []
         for domain in ('sar', 'rgb'):
@@ -195,19 +233,11 @@ class ClassScalePrototypeAligner(nn.Module):
             targets.extend(domain_targets)
         if not vectors:
             return self.prototypes.sum() * 0
-        vectors = F.normalize(torch.cat(vectors).float(), dim=1)
+        vectors = torch.cat(vectors)
         targets = torch.cat(targets).to(device=vectors.device, dtype=torch.long)
-        self._update_prototypes(vectors.detach(), targets)
-        prototypes = F.normalize(self.prototypes.float(), dim=1)
-        logits = vectors @ prototypes.transpose(0, 1) / self.temperature
-        active = self.prototype_counts >= self.min_anchor_count
-        logits = logits.masked_fill(~active[None, :], -1e4)
-        if self.class_margin > 0 and targets.unique().numel() > 1:
-            logits = logits.clone()
-            logits[torch.arange(logits.shape[0], device=logits.device), targets] -= \
-                self.class_margin
-        return self.loss_weight * F.cross_entropy(
-            logits, targets)
+        self._update_prototypes(
+            F.normalize(vectors.detach().float(), dim=1), targets)
+        return self._prototype_loss(vectors, targets)
 
 
 @ROTATED_DETECTORS.register_module()
