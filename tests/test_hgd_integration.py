@@ -13,6 +13,20 @@ MODULE_PATH = (Path(__file__).parents[1] / 'mmrotate' / 'models' /
 PROJECT_ROOT = Path(__file__).parents[1]
 
 
+def test_private_feature_adapter_starts_as_identity():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.detectors.dual_source_detector import \
+        ResidualFeatureAdapter
+
+    adapter = ResidualFeatureAdapter(256, 64)
+    feature = torch.randn(2, 256, 8, 8, requires_grad=True)
+    output = adapter(feature)
+    assert output.shape == feature.shape
+    assert torch.equal(output, feature)
+    output.sum().backward()
+    assert adapter.layers[-1].weight.grad is not None
+
+
 def load_hgd_modules():
     spec = importlib.util.spec_from_file_location('hgd_modules', MODULE_PATH)
     module = importlib.util.module_from_spec(spec)

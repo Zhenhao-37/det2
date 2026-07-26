@@ -7,6 +7,23 @@ from ..builder import ROTATED_DETECTORS
 from .trisource_H1stage_R2stage_detector import TriSourceDetector
 
 
+class ResidualFeatureAdapter(nn.Module):
+
+    def __init__(self, channels=256, hidden_channels=64):
+        super().__init__()
+        if channels <= 0 or hidden_channels <= 0:
+            raise ValueError('channels and hidden_channels must be positive')
+        self.layers = nn.Sequential(
+            nn.Conv2d(channels, hidden_channels, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(hidden_channels, channels, kernel_size=1))
+        nn.init.zeros_(self.layers[-1].weight)
+        nn.init.zeros_(self.layers[-1].bias)
+
+    def forward(self, feature):
+        return feature + self.layers(feature)
+
+
 class ClassScalePrototypeAligner(nn.Module):
 
     def __init__(self, in_channels=256,
