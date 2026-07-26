@@ -646,14 +646,17 @@ def test_hgd_config_restores_dynamic_submodule_optimization():
         PROJECT_ROOT / 'configs' / 'SM3Det' /
         'SM3Det_hgd_convnext_t.py'))
     assert cfg.lr_config.policy == 'dynamic'
+    assert cfg.lr_config.min_lr == 1e-6
     assert cfg.lr_config.extra_args == dict(
-        T=3, b=0.4, ema=0.001,
+        T=5, b=0.4, ema=0.01,
         backbone_policy='sigmoid_kl', head_policy='normal')
-    assert cfg.lr_config.reweight_losses['sar_loss_cls'] == 'sar_bbox_head'
-    assert cfg.lr_config.reweight_losses['rgb_loss_cls'] == 'rgb_roi_head'
-    assert cfg.lr_config.reweight_losses['loss_hgd_map_sar'] == 'backbone'
-    assert cfg.lr_config.reweight_losses['loss_hgd_map_rgb'] == 'backbone'
-    assert 'ifr_loss_cls' not in cfg.lr_config.reweight_losses
+    assert cfg.lr_config.reweight_losses == dict(
+        sar_loss_cls='sar_bbox_head', sar_loss_bbox='sar_bbox_head',
+        sar_loss_dfl='sar_bbox_head',
+        rgb_loss_rpn_cls='rgb_rpn_head',
+        rgb_loss_rpn_bbox='rgb_rpn_head',
+        rgb_loss_cls='rgb_roi_head', rgb_loss_bbox='rgb_roi_head')
+    assert cfg.lr_config.warmup_iters == 2000
 
 
 def test_dynamic_lr_keeps_zero_auxiliary_losses_finite():
@@ -721,3 +724,23 @@ def test_asymmetric_private_alignment_configs():
     assert complete.model.prototype_align.rotate_sampling is False
     assert complete.model.prototype_align.rgb_teacher is True
     assert complete.model.prototype_align.detach_shared is True
+
+
+def test_private_adapters_stay_below_five_percent_parameter_budget():
+    from mmcv import Config
+
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models import build_detector
+
+    cfg = Config.fromfile(str(
+        PROJECT_ROOT / 'configs' / 'SM3Det' /
+        'SM3Det_hgd_convnext_t_asym_private.py'))
+    detector = build_detector(cfg.model)
+    total_parameters = sum(parameter.numel()
+                           for parameter in detector.parameters())
+    adapter_parameters = sum(
+        parameter.numel() for name, parameter in detector.named_parameters()
+        if name.startswith('private_adapters.'))
+
+    assert adapter_parameters == 330880
+    assert adapter_parameters / total_parameters < 0.05
