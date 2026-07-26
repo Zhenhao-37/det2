@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -480,3 +481,28 @@ def test_hgd_config_restores_dynamic_submodule_optimization():
     assert cfg.lr_config.reweight_losses['loss_hgd_map_sar'] == 'backbone'
     assert cfg.lr_config.reweight_losses['loss_hgd_map_rgb'] == 'backbone'
     assert 'ifr_loss_cls' not in cfg.lr_config.reweight_losses
+
+
+def test_dynamic_lr_keeps_zero_auxiliary_losses_finite():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.core.hook.dynamic_lr import DynamicLrUpdaterHook
+
+    hook = DynamicLrUpdaterHook(
+        step=[1],
+        extra_args=dict(
+            T=3, b=0.4, ema=0.001,
+            backbone_policy='sigmoid_kl', head_policy='normal'),
+        reweight_losses={
+            'loss_active': 'backbone',
+            'loss_zero': 'backbone'},
+        warmup_iters=0)
+    hook.base_lr = [1.0]
+    hook.param_groups_param_names_mapping = {0: 'backbone.weight'}
+    runner = SimpleNamespace(
+        iter=1, epoch=0,
+        outputs={'log_vars': {'loss_active': 1.0, 'loss_zero': 0.0}})
+
+    learning_rates = hook.get_dynamic_lr(runner)
+
+    assert len(learning_rates) == 1
+    assert torch.isfinite(torch.tensor(learning_rates)).all()

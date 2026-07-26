@@ -14,7 +14,8 @@ class ClassScalePrototypeAligner(nn.Module):
                  scale_thresholds=(32.0, 96.0), temperature=0.1,
                  loss_weight=0.1, ema_momentum=0.99,
                  min_anchor_count=1, small_pool_grid=3,
-                 medium_pool_edges=True, class_margin=0.05):
+                 medium_pool_edges=True, class_margin=0.05,
+                 rotate_sampling=False):
         super().__init__()
         if not class_pairs:
             raise ValueError('class_pairs must not be empty')
@@ -38,6 +39,7 @@ class ClassScalePrototypeAligner(nn.Module):
         self.small_pool_grid = int(small_pool_grid)
         self.medium_pool_edges = bool(medium_pool_edges)
         self.class_margin = float(class_margin)
+        self.rotate_sampling = bool(rotate_sampling)
         prototype_count = len(class_pairs) * (len(scale_thresholds) + 1)
         prototypes = torch.empty(prototype_count, in_channels)
         nn.init.normal_(prototypes, std=0.02)
@@ -74,7 +76,7 @@ class ClassScalePrototypeAligner(nn.Module):
         return centers, torch.sqrt(width * height)
 
     def _sampling_points(self, centers, widths, heights, scale,
-                         image_w, image_h):
+                         image_w, image_h, angles=None):
         """Return normalized pooling points for one object scale group."""
         if scale == 0:
             offsets = centers.new_tensor((
@@ -82,16 +84,22 @@ class ClassScalePrototypeAligner(nn.Module):
                 (-0.25, 0.0), (0.0, 0.0), (0.25, 0.0),
                 (-0.25, 0.25), (0.0, 0.25), (0.25, 0.25)))
             offsets = offsets.unsqueeze(0)
-            points = centers[:, None, :] + offsets * torch.stack(
-                (widths, heights), dim=1)[:, None, :]
         elif scale == 1 and self.medium_pool_edges:
             offsets = centers.new_tensor((
                 (0.0, 0.0), (-0.35, 0.0), (0.35, 0.0),
                 (0.0, -0.35), (0.0, 0.35)))
-            points = centers[:, None, :] + offsets.unsqueeze(0) * torch.stack(
-                (widths, heights), dim=1)[:, None, :]
         else:
-            points = centers[:, None, :]
+            offsets = centers.new_zeros((1, 1, 2))
+        offsets = offsets * torch.stack(
+            (widths, heights), dim=1)[:, None, :]
+        if self.rotate_sampling and angles is not None:
+            cos_theta = angles.cos()[:, None]
+            sin_theta = angles.sin()[:, None]
+            x, y = offsets[..., 0], offsets[..., 1]
+            offsets = torch.stack((
+                x * cos_theta - y * sin_theta,
+                x * sin_theta + y * cos_theta), dim=-1)
+        points = centers[:, None, :] + offsets
         points = torch.stack((
             points[..., 0].clamp(0, max(image_w - 1, 0)),
             points[..., 1].clamp(0, max(image_h - 1, 0))), dim=-1)
@@ -110,7 +118,12 @@ class ClassScalePrototypeAligner(nn.Module):
             valid = common >= 0
             if not valid.any():
                 continue
-            centers, widths, heights = self._box_extent(image_boxes[valid])
+            valid_boxes = image_boxes[valid]
+            centers, widths, heights = self._box_extent(valid_boxes)
+            if self.rotate_sampling and valid_boxes.shape[-1] >= 5:
+                angles = valid_boxes[:, 4]
+            else:
+                angles = None
             sizes = torch.sqrt(widths * heights)
             common = common[valid]
             scales = torch.bucketize(sizes, thresholds)
@@ -123,7 +136,8 @@ class ClassScalePrototypeAligner(nn.Module):
                 level = min(int(scale), len(features) - 1)
                 points = self._sampling_points(
                     centers[selected], widths[selected], heights[selected],
-                    int(scale), image_w, image_h)
+                    int(scale), image_w, image_h,
+                    None if angles is None else angles[selected])
                 grid = points.reshape(1, 1, -1, 2).to(
                     dtype=features[level].dtype)
                 sampled = F.grid_sample(
