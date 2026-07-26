@@ -694,12 +694,25 @@ def test_asymmetric_private_alignment_configs():
     complete = Config.fromfile(str(
         config_dir / 'SM3Det_hgd_convnext_t_asym_private.py'))
 
+    for cfg, work_dir in (
+            (control, './work_dirs/b4-v2-proto05'),
+            (private_only, './work_dirs/b4-v3-private-only'),
+            (sar_only, './work_dirs/b4-v3-asym-sar'),
+            (complete, './work_dirs/b4-v3-asym-private')):
+        assert "_base_ = ['./SM3Det_hgd_convnext_t.py']" in cfg.text
+        assert cfg.work_dir == work_dir
+        assert cfg.load_from is None
+        assert cfg.resume_from is None
+
     assert control.model.prototype_align.loss_weight == 0.05
     assert control.model.prototype_align.rotate_sampling is False
     assert private_only.model.prototype_align is None
     assert private_only.model.private_adapter_channels == 64
     assert tuple(private_only.model.private_adapter_domains) == ('sar', 'rgb')
+    assert sar_only.model.private_adapter_channels == 64
     assert tuple(sar_only.model.private_adapter_domains) == ('sar',)
+    assert sar_only.model.prototype_align.loss_weight == 0.05
+    assert sar_only.model.prototype_align.rotate_sampling is False
     assert sar_only.model.prototype_align.rgb_teacher is True
     assert sar_only.model.prototype_align.detach_shared is True
     assert tuple(complete.model.private_adapter_domains) == ('sar', 'rgb')
