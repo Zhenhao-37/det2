@@ -679,3 +679,31 @@ def test_dynamic_lr_keeps_zero_auxiliary_losses_finite():
 
     assert len(learning_rates) == 1
     assert torch.isfinite(torch.tensor(learning_rates)).all()
+
+
+def test_asymmetric_private_alignment_configs():
+    from mmcv import Config
+
+    config_dir = PROJECT_ROOT / 'configs' / 'SM3Det'
+    control = Config.fromfile(str(
+        config_dir / 'SM3Det_hgd_convnext_t_proto05.py'))
+    private_only = Config.fromfile(str(
+        config_dir / 'SM3Det_hgd_convnext_t_private_only.py'))
+    sar_only = Config.fromfile(str(
+        config_dir / 'SM3Det_hgd_convnext_t_asym_sar.py'))
+    complete = Config.fromfile(str(
+        config_dir / 'SM3Det_hgd_convnext_t_asym_private.py'))
+
+    assert control.model.prototype_align.loss_weight == 0.05
+    assert control.model.prototype_align.rotate_sampling is False
+    assert private_only.model.prototype_align is None
+    assert private_only.model.private_adapter_channels == 64
+    assert tuple(private_only.model.private_adapter_domains) == ('sar', 'rgb')
+    assert tuple(sar_only.model.private_adapter_domains) == ('sar',)
+    assert sar_only.model.prototype_align.rgb_teacher is True
+    assert sar_only.model.prototype_align.detach_shared is True
+    assert tuple(complete.model.private_adapter_domains) == ('sar', 'rgb')
+    assert complete.model.prototype_align.loss_weight == 0.05
+    assert complete.model.prototype_align.rotate_sampling is False
+    assert complete.model.prototype_align.rgb_teacher is True
+    assert complete.model.prototype_align.detach_shared is True
