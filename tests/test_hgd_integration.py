@@ -715,6 +715,7 @@ def test_asymmetric_private_alignment_configs():
     assert sar_only.model.prototype_align.rotate_sampling is False
     assert sar_only.model.prototype_align.rgb_teacher is True
     assert sar_only.model.prototype_align.detach_shared is True
+    assert complete.model.private_adapter_channels == 64
     assert tuple(complete.model.private_adapter_domains) == ('sar', 'rgb')
     assert complete.model.prototype_align.loss_weight == 0.05
     assert complete.model.prototype_align.rotate_sampling is False
