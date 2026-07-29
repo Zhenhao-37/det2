@@ -13,6 +13,32 @@ MODULE_PATH = (Path(__file__).parents[1] / 'mmrotate' / 'models' /
 PROJECT_ROOT = Path(__file__).parents[1]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_moe_noisy_gating_stays_finite_under_fp16_autocast():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.backbones.convnext_moe import MoE_layer
+
+    layer = MoE_layer(dict(
+        noisy_gating=True,
+        num_experts=8,
+        top_k=2,
+        gating='cosine',
+        in_channels=4,
+        mid_channels=8,
+        pw_conv=torch.nn.Linear,
+        act_cfg=dict(type='GELU'),
+        use_grn=False)).cuda().train()
+    with torch.no_grad():
+        layer.w_noise.fill_(1000.)
+    features = torch.full((16, 4), 1000., device='cuda')
+
+    with torch.cuda.amp.autocast():
+        gates, load = layer.noisy_top_k_gating(features, True)
+
+    assert torch.isfinite(gates).all()
+    assert torch.isfinite(load).all()
+
+
 def test_private_feature_adapter_starts_as_identity():
     sys.path.insert(0, str(PROJECT_ROOT))
     from mmrotate.models.detectors.dual_source_detector import \

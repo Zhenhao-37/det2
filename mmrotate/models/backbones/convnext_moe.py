@@ -198,8 +198,10 @@ class MoE_layer(nn.Module):
             clean_logits = self.w_gate(x)
 
         if self.noisy_gating and train:
-            raw_noise_stddev = x @ self.w_noise
-            noise_stddev = ((self.softplus(raw_noise_stddev) + noise_epsilon) * train)
+            with torch.cuda.amp.autocast(enabled=False):
+                raw_noise_stddev = x.float() @ self.w_noise.float()
+                noise_stddev = (
+                    self.softplus(raw_noise_stddev) + noise_epsilon) * train
             noisy_logits = clean_logits + ( torch.randn_like(clean_logits) * noise_stddev)
             logits = noisy_logits
         else:
@@ -898,5 +900,4 @@ class ConvNeXt_moe_MultiInput(ConvNeXt_moe):
             warnings = self.load_state_dict(state_dict, False)
             print(warnings)
  
-
 
