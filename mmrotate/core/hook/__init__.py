@@ -1,5 +1,6 @@
-from .dynamic_lr import DynamicLrUpdaterHook 
+from .dynamic_lr import (DynamicLrUpdaterHook,
+                         FiniteGradientCumulativeFp16OptimizerHook)
 
 __all__ = [
-    'DynamicLrUpdaterHook'
+    'DynamicLrUpdaterHook', 'FiniteGradientCumulativeFp16OptimizerHook'
 ]

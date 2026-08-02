@@ -149,7 +149,33 @@ class MoE_layer(nn.Module):
     def _gates_to_load(self, gates):
         return (gates > 0).sum(0)
 
-    def _prob_in_top_k(self, clean_values, noisy_values, noise_stddev, noisy_top_values):
+    @staticmethod
+    def _nonfinite_report(tensors):
+        first_nonfinite = None
+        summaries = []
+        for name, tensor in tensors:
+            value = tensor.detach()
+            finite = torch.isfinite(value)
+            if first_nonfinite is None and not finite.all():
+                first_nonfinite = name
+            finite_values = value[finite]
+            finite_range = 'none'
+            if finite_values.numel():
+                finite_range = (
+                    f'[{finite_values.min().item():.6g}, '
+                    f'{finite_values.max().item():.6g}]')
+            summaries.append(
+                f'{name}(shape={tuple(value.shape)}, dtype={value.dtype}, '
+                f'nan={torch.isnan(value).sum().item()}, '
+                f'posinf={torch.isposinf(value).sum().item()}, '
+                f'neginf={torch.isneginf(value).sum().item()}, '
+                f'finite_range={finite_range})')
+        return (
+            'MoE noisy gating produced invalid Normal.cdf input; '
+            f'first_nonfinite={first_nonfinite}; ' + '; '.join(summaries))
+
+    def _prob_in_top_k(self, clean_values, noisy_values, noise_stddev,
+                       noisy_top_values, diagnostic_tensors=()):
         batch = clean_values.size(0)
         m = noisy_top_values.size(1)
         top_values_flat = noisy_top_values.flatten() # (bs x m)
@@ -168,8 +194,22 @@ class MoE_layer(nn.Module):
         # is each value currently in the top k.
 
         normal = Normal(self.mean.to(noise_stddev.device), self.std.to(noise_stddev.device))
-        prob_if_in = normal.cdf((clean_values - threshold_if_in)/noise_stddev)
-        prob_if_out = normal.cdf((clean_values - threshold_if_out)/noise_stddev)
+        cdf_input_if_in = (clean_values - threshold_if_in) / noise_stddev
+        cdf_input_if_out = (clean_values - threshold_if_out) / noise_stddev
+        try:
+            prob_if_in = normal.cdf(cdf_input_if_in)
+            prob_if_out = normal.cdf(cdf_input_if_out)
+        except ValueError as error:
+            if (not torch.isfinite(cdf_input_if_in).all()
+                    or not torch.isfinite(cdf_input_if_out).all()):
+                tensors = diagnostic_tensors + (
+                    ('threshold_if_in', threshold_if_in),
+                    ('threshold_if_out', threshold_if_out),
+                    ('cdf_input_if_in', cdf_input_if_in),
+                    ('cdf_input_if_out', cdf_input_if_out))
+                raise FloatingPointError(
+                    self._nonfinite_report(tensors)) from error
+            raise
         prob = torch.where(is_in, prob_if_in, prob_if_out)
         return prob
 
@@ -219,7 +259,17 @@ class MoE_layer(nn.Module):
         gates = zeros.scatter(-1, top_k_indices, top_k_gates)  
 
         if self.noisy_gating and self.k < self.num_experts and train:
-            load = (self._prob_in_top_k(clean_logits, noisy_logits, noise_stddev, top_logits)).sum(0)
+            diagnostic_tensors = (
+                ('x', x),
+                ('w_noise', self.w_noise),
+                ('clean_logits', clean_logits),
+                ('raw_noise_stddev', raw_noise_stddev),
+                ('noise_stddev', noise_stddev),
+                ('noisy_logits', noisy_logits),
+                ('top_logits', top_logits))
+            load = self._prob_in_top_k(
+                clean_logits, noisy_logits, noise_stddev, top_logits,
+                diagnostic_tensors).sum(0)
         else:
             load = self._gates_to_load(gates)
         return gates, load
@@ -900,4 +950,3 @@ class ConvNeXt_moe_MultiInput(ConvNeXt_moe):
             warnings = self.load_state_dict(state_dict, False)
             print(warnings)
  
-

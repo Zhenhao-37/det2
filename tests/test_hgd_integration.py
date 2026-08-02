@@ -39,6 +39,59 @@ def test_moe_noisy_gating_stays_finite_under_fp16_autocast():
     assert torch.isfinite(load).all()
 
 
+def test_moe_noisy_gating_reports_first_nonfinite_tensor():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.models.backbones.convnext_moe import MoE_layer
+
+    layer = MoE_layer(dict(
+        noisy_gating=True,
+        num_experts=8,
+        top_k=2,
+        gating='cosine',
+        in_channels=4,
+        mid_channels=8,
+        pw_conv=torch.nn.Linear,
+        act_cfg=dict(type='GELU'),
+        use_grn=False)).train()
+    features = torch.ones(16, 4)
+    features[0, 0] = float('nan')
+
+    with pytest.raises(
+            FloatingPointError,
+            match=r'MoE noisy gating.*first_nonfinite=x'):
+        layer.noisy_top_k_gating(features, True)
+
+
+def test_fp16_optimizer_reports_first_nonfinite_gradient():
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from mmrotate.core.hook import FiniteGradientCumulativeFp16OptimizerHook
+
+    model = torch.nn.Module()
+    model.w_noise = torch.nn.Parameter(torch.ones(2))
+    model.w_noise.grad = torch.tensor([float('nan'), float('inf')])
+    hook = FiniteGradientCumulativeFp16OptimizerHook(
+        cumulative_iters=8,
+        loss_scale='dynamic',
+        grad_clip=dict(max_norm=35, norm_type=2))
+    hook.before_run(SimpleNamespace(model=model))
+
+    with pytest.raises(
+            FloatingPointError,
+            match=r'w_noise.*nan=1.*posinf=1.*loss_scale='):
+        hook.clip_grads(model.parameters())
+
+
+def test_private_only_config_checks_gradients_before_optimizer_step():
+    from mmcv import Config
+
+    cfg = Config.fromfile(str(
+        PROJECT_ROOT / 'configs' / 'SM3Det' /
+        'SM3Det_hgd_convnext_t_private_only.py'))
+
+    assert cfg.optimizer_config.type == \
+        'FiniteGradientCumulativeFp16OptimizerHook'
+
+
 def test_private_feature_adapter_starts_as_identity():
     sys.path.insert(0, str(PROJECT_ROOT))
     from mmrotate.models.detectors.dual_source_detector import \

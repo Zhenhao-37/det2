@@ -7,3 +7,4 @@ model = dict(
     prototype_align=None)
 load_from = None
 resume_from = None
+optimizer_config = dict(type='FiniteGradientCumulativeFp16OptimizerHook')

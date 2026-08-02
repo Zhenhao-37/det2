@@ -1,10 +1,11 @@
-import numbers
 from math import cos, pi
 from typing import Callable, List, Optional, Union
 
 import mmcv
 from mmcv import runner
-from mmcv.runner.hooks.hook import HOOKS, Hook
+from mmcv.runner.hooks.hook import HOOKS
+from mmcv.runner.hooks.optimizer import \
+    GradientCumulativeFp16OptimizerHook
 import torch
 import numpy as np 
 from scipy.special import kl_div
@@ -41,7 +42,36 @@ class EMA_meter:
     
     def get(self):
         return self.ema if self.ema is not None else 1e-3
-    
+
+
+@HOOKS.register_module()
+class FiniteGradientCumulativeFp16OptimizerHook(
+        GradientCumulativeFp16OptimizerHook):
+    def before_run(self, runner):
+        self._parameter_names = {
+            id(parameter): name
+            for name, parameter in runner.model.named_parameters()
+        }
+
+    def clip_grads(self, params):
+        params = [
+            parameter for parameter in params
+            if parameter.requires_grad and parameter.grad is not None
+        ]
+        for parameter in params:
+            grad = parameter.grad
+            values = grad.coalesce().values() if grad.is_sparse else grad
+            if torch.isfinite(values).all():
+                continue
+            raise FloatingPointError(
+                'Non-finite gradient before optimizer step; '
+                f'parameter={self._parameter_names[id(parameter)]}; '
+                f'nan={torch.isnan(values).sum().item()}; '
+                f'posinf={torch.isposinf(values).sum().item()}; '
+                f'neginf={torch.isneginf(values).sum().item()}; '
+                f'loss_scale={self.loss_scaler.get_scale():g}')
+        return super().clip_grads(params)
+
 @HOOKS.register_module()
 class DynamicLrUpdaterHook(LrUpdaterHook):
     """Step LR scheduler with min_lr clipping.
